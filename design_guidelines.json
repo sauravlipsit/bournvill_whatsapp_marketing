@@ -1,0 +1,78 @@
+{
+  "theme": "Light",
+  "archetype": "1 (Organic & Earthy)",
+  "emotional_tone": "Warm, inviting, artisanal, and efficient.",
+  "colors": {
+    "primary": "#8B5A2B",
+    "primary_hover": "#6B4423",
+    "secondary": "#D2691E",
+    "background": "#FAFAF8",
+    "surface": "#FFFFFF",
+    "text_main": "#3E2723",
+    "text_muted": "#795548",
+    "border": "#EFEBE9",
+    "success": "#689F38",
+    "warning": "#FBC02D",
+    "danger": "#D32F2F"
+  },
+  "typography": {
+    "heading_font": "Outfit",
+    "body_font": "Work Sans",
+    "hierarchy": {
+      "h1": "text-4xl sm:text-5xl font-semibold tracking-tight text-[#3E2723]",
+      "h2": "text-2xl sm:text-3xl font-medium tracking-tight text-[#3E2723]",
+      "h3": "text-xl sm:text-2xl font-medium text-[#3E2723]",
+      "body": "text-base text-[#795548] leading-relaxed",
+      "small": "text-sm text-[#795548]"
+    }
+  },
+  "layout_and_spacing": {
+    "spacing_scale": "Generous spacing. Use p-6 or p-8 for standard cards.",
+    "sidebar": "Fixed left navigation, background #FAFAF8 with 1px right border #EFEBE9.",
+    "dashboard_grid": "Bento-style grid. Base: grid-cols-1 md:grid-cols-3 lg:grid-cols-4 with gap-6.",
+    "container_radius": "rounded-2xl for soft, welcoming edges."
+  },
+  "components": {
+    "cards": "bg-white border border-[#EFEBE9] shadow-sm shadow-[#8B5A2B]/5 rounded-2xl p-6",
+    "buttons": {
+      "primary": "bg-[#8B5A2B] hover:bg-[#6B4423] text-white rounded-xl px-4 py-2 font-medium transition-colors",
+      "secondary": "bg-[#FAFAF8] border border-[#EFEBE9] text-[#3E2723] hover:bg-[#EFEBE9] rounded-xl px-4 py-2 transition-colors"
+    },
+    "tables": "Shadcn UI table, customized. text-[#795548] for headers, text-[#3E2723] for row data. No zebra striping, just a subtle border-b border-[#EFEBE9].",
+    "inputs": "bg-white border border-[#EFEBE9] rounded-xl px-4 py-2 text-[#3E2723] focus:ring-2 focus:ring-[#8B5A2B]/20 focus:border-[#8B5A2B] outline-none"
+  },
+  "visual_enhancers": {
+    "shadows": "Use soft, ambient shadows. Avoid harsh black drop shadows.",
+    "icons": "lucide-react with stroke-width: 1.5 for a clean, elegant look.",
+    "borders": "1px solid #EFEBE9 to define structure and maintain cleanliness."
+  },
+  "media": {
+    "login_background": "https://images.pexels.com/photos/37174129/pexels-photo-37174129.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+    "ai_writer_banner": "https://images.unsplash.com/photo-1517427294546-5aa121f68e8a?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NTYxODd8MHwxfHNlYXJjaHwyfHxjaG9jb2xhdGUlMjBkZXNzZXJ0JTIwY2FrZSUyMGNvZmZlZXxlbnwwfHx8fDE3ODIxODYxMjV8MA&ixlib=rb-4.1.0&q=85",
+    "dashboard_decorative": "https://images.pexels.com/photos/31672060/pexels-photo-31672060.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"
+  },
+  "testing": {
+    "requirements": "All interactive and key informational elements MUST include a data-testid attribute to facilitate robust automated testing (e.g., data-testid='login-submit-button', data-testid='sidebar-customers-link')."
+  },
+  "features_to_implement": [
+    "Sidebar Navigation (Dashboard, Customers, Campaigns, Templates, AI Writer, Logs, Settings)",
+    "Admin Login Page",
+    "Analytics Dashboard (KPIs: total customers, messages sent, delivered, failed, upcoming birthdays/anniversaries)",
+    "Customers Management (List, Add/Edit/Delete, Search, CSV Import/Export. Fields: name, mobile, birthday, anniversary, gender, favorite items, last visit, total orders, customer type, notes)",
+    "Campaigns Page (Create/Schedule campaigns, view logs)",
+    "Templates Library (Birthday, festival, discount, thank you, feedback)",
+    "AI Promotional Message Writer (Claude-powered UI, generates copy for prompts like 'Weekend cake offer')",
+    "WhatsApp Logs Page"
+  ],
+  "instructions_to_main_agent": [
+    "Ensure all components are created as .js or .jsx files, not .tsx.",
+    "Install necessary packages: lucide-react for icons, recharts for dashboard charts, date-fns for scheduling features.",
+    "Use Shadcn UI for standard components (Tables, Inputs, Dialogs, Select, Tabs, Calendar) but thoroughly customize their colors and radii to match this earthy, rounded-2xl palette.",
+    "The admin login page MUST use 'login_background' as a full-cover image with a glassmorphism (backdrop-blur-xl bg-white/70) card for the login form.",
+    "The Dashboard should be built using a Bento-style grid. Inject 'dashboard_decorative' image creatively, perhaps as a background in a welcome widget.",
+    "For the AI Writer page, create a split layout: left side for prompt input and tone selection, right side for the generated preview. Use 'ai_writer_banner' as a subtle header image for this section.",
+    "Absolutely NO purple gradients, NO 'tech blue', and NO generic SaaS aesthetics. Stick to the cafe/bakery warmth: Cream, Mocha, Terracotta.",
+    "Add 'data-testid' to ALL interactive elements. This is a critical requirement.",
+    "Populate the app with realistic mock data (customers, campaigns, templates, analytics) relevant to 'Bournvill Cafe & Bakery'."
+  ]
+}
