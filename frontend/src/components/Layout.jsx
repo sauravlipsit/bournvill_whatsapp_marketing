@@ -1,13 +1,15 @@
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import {
   LayoutDashboard, Users, Send, FileText, Sparkles, ScrollText, Settings as SettingsIcon,
-  LogOut, Coffee,
+  LogOut, Coffee, PartyPopper, Ticket,
 } from "lucide-react";
 
 const links = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, testid: "nav-dashboard" },
   { to: "/customers", label: "Customers", icon: Users, testid: "nav-customers" },
   { to: "/campaigns", label: "Campaigns", icon: Send, testid: "nav-campaigns" },
+  { to: "/festivals", label: "Festivals", icon: PartyPopper, testid: "nav-festivals" },
+  { to: "/coupons", label: "Coupons", icon: Ticket, testid: "nav-coupons" },
   { to: "/templates", label: "Templates", icon: FileText, testid: "nav-templates" },
   { to: "/ai-writer", label: "AI Writer", icon: Sparkles, testid: "nav-ai-writer" },
   { to: "/logs", label: "WhatsApp Logs", icon: ScrollText, testid: "nav-logs" },

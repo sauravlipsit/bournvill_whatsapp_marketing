@@ -1,14 +1,14 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, UploadFile, File, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, PlainTextResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
-from typing import List, Optional, Literal
+from typing import Optional, Literal
 from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
-import os, uuid, logging, jwt, bcrypt, csv, io
+import os, uuid, logging, jwt, bcrypt, csv, io, httpx, random, string
 import pandas as pd
 
 from emergentintegrations.llm.chat import LlmChat, UserMessage
@@ -25,11 +25,20 @@ EMERGENT_LLM_KEY = os.environ['EMERGENT_LLM_KEY']
 ADMIN_EMAIL = os.environ['ADMIN_EMAIL']
 ADMIN_PASSWORD = os.environ['ADMIN_PASSWORD']
 
+META_ACCESS_TOKEN = os.environ.get('META_ACCESS_TOKEN', '')
+META_PHONE_NUMBER_ID = os.environ.get('META_PHONE_NUMBER_ID', '')
+META_WABA_ID = os.environ.get('META_WABA_ID', '')
+WHATSAPP_LIVE_MODE = os.environ.get('WHATSAPP_LIVE_MODE', 'false').lower() == 'true'
+WEBHOOK_VERIFY_TOKEN = os.environ.get('WEBHOOK_VERIFY_TOKEN', 'bournvill_webhook_2026')
+
 app = FastAPI(title="Bournvill Cafe WhatsApp Marketing")
 api = APIRouter(prefix="/api")
 security = HTTPBearer()
 
+log = logging.getLogger("bournvill")
 
+
+# ---------- Models ----------
 class LoginIn(BaseModel):
     email: str
     password: str
@@ -106,8 +115,10 @@ class MessageLog(BaseModel):
     mobile: str
     message: str
     kind: str
-    status: Literal["Sent", "Delivered", "Failed"] = "Sent"
+    status: Literal["Sent", "Delivered", "Failed", "Read"] = "Sent"
     campaign_id: Optional[str] = None
+    provider_message_id: Optional[str] = None
+    error: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
@@ -116,6 +127,60 @@ class AIWriteIn(BaseModel):
     tone: Optional[str] = "Warm & Friendly"
 
 
+class WhatsAppConfig(BaseModel):
+    access_token: str = ""
+    phone_number_id: str = ""
+    waba_id: str = ""
+    live_mode: bool = False
+    default_template: str = "hello_world"
+    updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class Festival(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    date: str
+    message: str
+    enabled: bool = True
+    icon: str = "sparkles"
+    last_run: Optional[str] = None
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class FestivalIn(BaseModel):
+    name: str
+    date: str
+    message: str
+    enabled: bool = True
+    icon: str = "sparkles"
+
+
+class Coupon(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    code: str
+    label: str
+    discount: str
+    expiry: str
+    usage_limit: int = 100
+    used: int = 0
+    active: bool = True
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class CouponIn(BaseModel):
+    label: str
+    discount: str
+    expiry: str
+    prefix: Optional[str] = "BV"
+    usage_limit: int = 100
+
+
+class TestSendIn(BaseModel):
+    mobile: str
+    template_name: Optional[str] = "hello_world"
+
+
+# ---------- Helpers ----------
 def make_token(email: str) -> str:
     return jwt.encode(
         {"sub": email, "exp": datetime.now(timezone.utc) + timedelta(days=7)},
@@ -141,18 +206,117 @@ def personalize(body: str, c: dict) -> str:
         .replace("{Coupon}", f"BV{uuid.uuid4().hex[:4].upper()}"))
 
 
-async def mock_send_whatsapp(customer: dict, message: str, kind: str, campaign_id: Optional[str] = None):
-    import random
-    r = random.random()
-    status = "Delivered" if r < 0.9 else ("Failed" if r < 0.95 else "Sent")
-    log = MessageLog(
-        customer_id=customer["id"], customer_name=customer["name"], mobile=customer["mobile"],
-        message=message, kind=kind, status=status, campaign_id=campaign_id,
+def clean_mobile(mobile: str) -> str:
+    return "".join(ch for ch in mobile if ch.isdigit())
+
+
+async def get_whatsapp_config() -> dict:
+    cfg = await db.whatsapp_config.find_one({"_id": "singleton"}, {"_id": 0})
+    if not cfg:
+        cfg = {
+            "access_token": META_ACCESS_TOKEN,
+            "phone_number_id": META_PHONE_NUMBER_ID,
+            "waba_id": META_WABA_ID,
+            "live_mode": WHATSAPP_LIVE_MODE,
+            "default_template": "hello_world",
+        }
+    return cfg
+
+
+async def send_meta_whatsapp(to_mobile: str, text_body: Optional[str] = None,
+                              template_name: Optional[str] = None,
+                              template_params: Optional[list] = None) -> dict:
+    cfg = await get_whatsapp_config()
+    if not cfg.get("access_token") or not cfg.get("phone_number_id"):
+        return {"ok": False, "error": "WhatsApp not configured"}
+
+    url = f"https://graph.facebook.com/v22.0/{cfg['phone_number_id']}/messages"
+    headers = {
+        "Authorization": f"Bearer {cfg['access_token']}",
+        "Content-Type": "application/json",
+    }
+    to_clean = clean_mobile(to_mobile)
+
+    if template_name:
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to_clean,
+            "type": "template",
+            "template": {
+                "name": template_name,
+                "language": {"code": "en_US"},
+            },
+        }
+        if template_params:
+            payload["template"]["components"] = [{
+                "type": "body",
+                "parameters": [{"type": "text", "text": p} for p in template_params],
+            }]
+    else:
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to_clean,
+            "type": "text",
+            "text": {"body": text_body or ""},
+        }
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as h:
+            r = await h.post(url, headers=headers, json=payload)
+        if r.status_code == 200:
+            data = r.json()
+            mid = data.get("messages", [{}])[0].get("id")
+            return {"ok": True, "message_id": mid, "response": data}
+        else:
+            err = r.text
+            log.warning("Meta API error %s: %s", r.status_code, err)
+            return {"ok": False, "error": err, "status_code": r.status_code}
+    except Exception as e:
+        log.exception("send_meta_whatsapp exception")
+        return {"ok": False, "error": str(e)}
+
+
+async def send_whatsapp(customer: dict, message: str, kind: str,
+                         campaign_id: Optional[str] = None,
+                         use_template: Optional[str] = None) -> str:
+    """Send a WhatsApp message and log it. Returns status."""
+    cfg = await get_whatsapp_config()
+    log_entry = MessageLog(
+        customer_id=customer["id"],
+        customer_name=customer["name"],
+        mobile=customer["mobile"],
+        message=message,
+        kind=kind,
+        status="Sent",
+        campaign_id=campaign_id,
     )
-    await db.logs.insert_one(log.model_dump())
-    return status
+
+    if cfg.get("live_mode") and cfg.get("access_token"):
+        if use_template:
+            first_name = (customer.get("name") or "").split()[0] or "Friend"
+            result = await send_meta_whatsapp(
+                customer["mobile"],
+                template_name=use_template,
+                template_params=[first_name],
+            )
+        else:
+            result = await send_meta_whatsapp(customer["mobile"], text_body=message)
+        if result["ok"]:
+            log_entry.status = "Sent"
+            log_entry.provider_message_id = result.get("message_id")
+        else:
+            log_entry.status = "Failed"
+            log_entry.error = str(result.get("error", ""))[:500]
+    else:
+        # Mock mode: 90% Delivered, 5% Failed, 5% Sent
+        r = random.random()
+        log_entry.status = "Delivered" if r < 0.9 else ("Failed" if r < 0.95 else "Sent")
+
+    await db.logs.insert_one(log_entry.model_dump())
+    return log_entry.status
 
 
+# ---------- Auth ----------
 @api.post("/auth/login")
 async def login(inp: LoginIn):
     admin = await db.admins.find_one({"email": inp.email})
@@ -166,6 +330,7 @@ async def me(user: str = Depends(get_user)):
     return {"email": user}
 
 
+# ---------- Customers ----------
 @api.get("/customers")
 async def list_customers(q: str = "", user: str = Depends(get_user)):
     query = {}
@@ -254,6 +419,7 @@ async def import_customers(file: UploadFile = File(...), user: str = Depends(get
     return {"inserted": inserted}
 
 
+# ---------- Templates ----------
 @api.get("/templates")
 async def list_templates(user: str = Depends(get_user)):
     return await db.templates.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
@@ -278,6 +444,7 @@ async def del_template(tid: str, user: str = Depends(get_user)):
     return {"ok": True}
 
 
+# ---------- Campaigns ----------
 @api.get("/campaigns")
 async def list_campaigns(user: str = Depends(get_user)):
     return await db.campaigns.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
@@ -292,6 +459,23 @@ async def add_campaign(inp: CampaignIn, user: str = Depends(get_user)):
     return c
 
 
+@api.get("/campaigns/{cid}/preview")
+async def preview_campaign(cid: str, user: str = Depends(get_user)):
+    camp = await db.campaigns.find_one({"id": cid}, {"_id": 0})
+    if not camp:
+        raise HTTPException(404, "Campaign not found")
+    q = {} if camp["audience"] == "All" else {"customer_type": camp["audience"]}
+    recipients = await db.customers.find(q, {"_id": 0}).to_list(5000)
+    sample = recipients[0] if recipients else {"name": "Sample Customer",
+                                                 "mobile": "+91XXXXXXXXXX", "favorite_items": "coffee"}
+    return {
+        "recipient_count": len(recipients),
+        "audience": camp["audience"],
+        "sample_preview": personalize(camp["message"], sample),
+        "sample_recipient": sample.get("name", ""),
+    }
+
+
 @api.post("/campaigns/{cid}/send")
 async def send_campaign(cid: str, user: str = Depends(get_user)):
     camp = await db.campaigns.find_one({"id": cid}, {"_id": 0})
@@ -302,12 +486,15 @@ async def send_campaign(cid: str, user: str = Depends(get_user)):
     sent = delivered = failed = 0
     for cust in customers:
         msg = personalize(camp["message"], cust)
-        st = await mock_send_whatsapp(cust, msg, "Campaign", campaign_id=cid)
+        st = await send_whatsapp(cust, msg, "Campaign", campaign_id=cid)
         sent += 1
-        if st == "Delivered": delivered += 1
-        elif st == "Failed": failed += 1
+        if st in ("Delivered", "Read"):
+            delivered += 1
+        elif st == "Failed":
+            failed += 1
     await db.campaigns.update_one({"id": cid}, {"$set": {
-        "status": "Sent", "sent_count": sent, "delivered_count": delivered, "failed_count": failed,
+        "status": "Sent", "sent_count": sent,
+        "delivered_count": delivered, "failed_count": failed,
     }})
     return {"sent": sent, "delivered": delivered, "failed": failed}
 
@@ -318,13 +505,16 @@ async def del_campaign(cid: str, user: str = Depends(get_user)):
     return {"ok": True}
 
 
+# ---------- Logs ----------
 @api.get("/logs")
 async def list_logs(limit: int = 200, user: str = Depends(get_user)):
     return await db.logs.find({}, {"_id": 0}).sort("created_at", -1).to_list(limit)
 
 
+# ---------- Birthday / Anniversary automation ----------
 def _match_mmdd(iso_date: Optional[str], today: date) -> bool:
-    if not iso_date: return False
+    if not iso_date:
+        return False
     try:
         d = datetime.fromisoformat(iso_date).date()
         return d.month == today.month and d.day == today.day
@@ -333,7 +523,8 @@ def _match_mmdd(iso_date: Optional[str], today: date) -> bool:
 
 
 def _upcoming(iso_date: Optional[str], today: date, days: int) -> bool:
-    if not iso_date: return False
+    if not iso_date:
+        return False
     try:
         d = datetime.fromisoformat(iso_date).date()
         this_year = d.replace(year=today.year)
@@ -385,26 +576,117 @@ async def automation_run(user: str = Depends(get_user)):
 
     sent_b = sent_a = 0
     for c in bdays:
-        if await already_sent(c["id"], "Birthday"): continue
-        await mock_send_whatsapp(c, personalize(BIRTHDAY_MSG, c), "Birthday")
+        if await already_sent(c["id"], "Birthday"):
+            continue
+        await send_whatsapp(c, personalize(BIRTHDAY_MSG, c), "Birthday")
         sent_b += 1
     for c in anniv:
-        if await already_sent(c["id"], "Anniversary"): continue
-        await mock_send_whatsapp(c, personalize(ANNIV_MSG, c), "Anniversary")
+        if await already_sent(c["id"], "Anniversary"):
+            continue
+        await send_whatsapp(c, personalize(ANNIV_MSG, c), "Anniversary")
         sent_a += 1
     return {"birthday_sent": sent_b, "anniversary_sent": sent_a}
 
 
+# ---------- Festivals ----------
+@api.get("/festivals")
+async def list_festivals(user: str = Depends(get_user)):
+    return await db.festivals.find({}, {"_id": 0}).sort("date", 1).to_list(200)
+
+
+@api.post("/festivals")
+async def add_festival(inp: FestivalIn, user: str = Depends(get_user)):
+    f = Festival(**inp.model_dump())
+    await db.festivals.insert_one(f.model_dump())
+    return f
+
+
+@api.put("/festivals/{fid}")
+async def upd_festival(fid: str, inp: FestivalIn, user: str = Depends(get_user)):
+    await db.festivals.update_one({"id": fid}, {"$set": inp.model_dump()})
+    return {"ok": True}
+
+
+@api.delete("/festivals/{fid}")
+async def del_festival(fid: str, user: str = Depends(get_user)):
+    await db.festivals.delete_one({"id": fid})
+    return {"ok": True}
+
+
+@api.post("/festivals/{fid}/send")
+async def send_festival(fid: str, user: str = Depends(get_user)):
+    f = await db.festivals.find_one({"id": fid}, {"_id": 0})
+    if not f:
+        raise HTTPException(404, "Festival not found")
+    customers = await db.customers.find({}, {"_id": 0}).to_list(5000)
+    sent = delivered = failed = 0
+    for cust in customers:
+        msg = personalize(f["message"], cust)
+        st = await send_whatsapp(cust, msg, f"Festival:{f['name']}")
+        sent += 1
+        if st in ("Delivered", "Read"):
+            delivered += 1
+        elif st == "Failed":
+            failed += 1
+    await db.festivals.update_one({"id": fid}, {"$set": {"last_run": datetime.now(timezone.utc).isoformat()}})
+    return {"sent": sent, "delivered": delivered, "failed": failed}
+
+
+# ---------- Coupons ----------
+def gen_code(prefix: str = "BV") -> str:
+    return f"{prefix.upper()}{''.join(random.choices(string.ascii_uppercase + string.digits, k=6))}"
+
+
+@api.get("/coupons")
+async def list_coupons(user: str = Depends(get_user)):
+    return await db.coupons.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+
+
+@api.post("/coupons")
+async def add_coupon(inp: CouponIn, user: str = Depends(get_user)):
+    code = gen_code(inp.prefix or "BV")
+    while await db.coupons.find_one({"code": code}):
+        code = gen_code(inp.prefix or "BV")
+    c = Coupon(
+        code=code, label=inp.label, discount=inp.discount,
+        expiry=inp.expiry, usage_limit=inp.usage_limit,
+    )
+    await db.coupons.insert_one(c.model_dump())
+    return c
+
+
+@api.post("/coupons/{cid}/redeem")
+async def redeem_coupon(cid: str, user: str = Depends(get_user)):
+    c = await db.coupons.find_one({"id": cid}, {"_id": 0})
+    if not c:
+        raise HTTPException(404, "Coupon not found")
+    if not c["active"]:
+        raise HTTPException(400, "Coupon inactive")
+    if c["used"] >= c["usage_limit"]:
+        raise HTTPException(400, "Coupon usage limit reached")
+    await db.coupons.update_one({"id": cid}, {"$inc": {"used": 1}})
+    return {"ok": True, "used": c["used"] + 1, "limit": c["usage_limit"]}
+
+
+@api.delete("/coupons/{cid}")
+async def del_coupon(cid: str, user: str = Depends(get_user)):
+    await db.coupons.delete_one({"id": cid})
+    return {"ok": True}
+
+
+# ---------- Analytics ----------
 @api.get("/analytics")
 async def analytics(user: str = Depends(get_user)):
     total_customers = await db.customers.count_documents({})
     total_logs = await db.logs.count_documents({})
-    delivered = await db.logs.count_documents({"status": "Delivered"})
+    delivered = await db.logs.count_documents({"status": {"$in": ["Delivered", "Read"]}})
+    sent_ok = await db.logs.count_documents({"status": {"$in": ["Sent", "Delivered", "Read"]}})
     failed = await db.logs.count_documents({"status": "Failed"})
     campaigns_count = await db.campaigns.count_documents({})
     vip = await db.customers.count_documents({"customer_type": "VIP"})
     regular = await db.customers.count_documents({"customer_type": "Regular"})
     new_c = await db.customers.count_documents({"customer_type": "New"})
+    coupons_active = await db.coupons.count_documents({"active": True})
 
     trend = []
     for i in range(6, -1, -1):
@@ -415,16 +697,18 @@ async def analytics(user: str = Depends(get_user)):
 
     return {
         "total_customers": total_customers,
-        "messages_sent": total_logs,
+        "messages_sent": sent_ok,
         "delivered": delivered,
         "failed": failed,
         "campaigns": campaigns_count,
+        "coupons_active": coupons_active,
         "delivery_rate": round((delivered / total_logs * 100), 1) if total_logs else 0,
         "segments": {"VIP": vip, "Regular": regular, "New": new_c},
         "trend": trend,
     }
 
 
+# ---------- AI Writer ----------
 @api.post("/ai/write")
 async def ai_write(inp: AIWriteIn, user: str = Depends(get_user)):
     system = (
@@ -444,15 +728,114 @@ async def ai_write(inp: AIWriteIn, user: str = Depends(get_user)):
         reply = await chat.send_message(UserMessage(text=prompt))
         return {"message": str(reply).strip()}
     except Exception as e:
-        logging.exception("AI write failed")
+        log.exception("AI write failed")
         raise HTTPException(500, f"AI error: {e}")
+
+
+# ---------- WhatsApp Settings ----------
+@api.get("/settings/whatsapp")
+async def get_whatsapp(user: str = Depends(get_user)):
+    cfg = await get_whatsapp_config()
+    tok = cfg.get("access_token", "")
+    return {
+        "access_token_masked": (tok[:6] + "..." + tok[-4:]) if len(tok) > 12 else tok,
+        "phone_number_id": cfg.get("phone_number_id", ""),
+        "waba_id": cfg.get("waba_id", ""),
+        "live_mode": cfg.get("live_mode", False),
+        "default_template": cfg.get("default_template", "hello_world"),
+        "configured": bool(cfg.get("access_token") and cfg.get("phone_number_id")),
+    }
+
+
+@api.put("/settings/whatsapp")
+async def update_whatsapp(cfg: WhatsAppConfig, user: str = Depends(get_user)):
+    data = cfg.model_dump()
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    # Preserve existing token if new one is masked / empty
+    existing = await db.whatsapp_config.find_one({"_id": "singleton"})
+    if existing and (not data["access_token"] or "..." in data["access_token"]):
+        data["access_token"] = existing["access_token"]
+    await db.whatsapp_config.update_one(
+        {"_id": "singleton"}, {"$set": data}, upsert=True
+    )
+    return {"ok": True}
+
+
+@api.post("/settings/whatsapp/test")
+async def test_whatsapp(inp: TestSendIn, user: str = Depends(get_user)):
+    result = await send_meta_whatsapp(
+        inp.mobile,
+        template_name=inp.template_name or "hello_world",
+    )
+    if result["ok"]:
+        # log it
+        log_entry = MessageLog(
+            customer_id="test",
+            customer_name="Test Send",
+            mobile=inp.mobile,
+            message=f"Test template: {inp.template_name}",
+            kind="Test",
+            status="Sent",
+            provider_message_id=result.get("message_id"),
+        )
+        await db.logs.insert_one(log_entry.model_dump())
+        return {"ok": True, "message_id": result.get("message_id")}
+    return {"ok": False, "error": str(result.get("error", ""))[:1000]}
+
+
+# ---------- Webhook ----------
+@app.get("/api/webhooks/whatsapp")
+async def verify_webhook(request: Request):
+    params = request.query_params
+    if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == WEBHOOK_VERIFY_TOKEN:
+        return PlainTextResponse(params.get("hub.challenge", ""))
+    raise HTTPException(403, "Verification failed")
+
+
+@app.post("/api/webhooks/whatsapp")
+async def receive_webhook(request: Request):
+    try:
+        payload = await request.json()
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value", {})
+                for st in value.get("statuses", []):
+                    mid = st.get("id")
+                    status = st.get("status", "").capitalize()  # sent, delivered, read, failed
+                    if mid and status:
+                        await db.logs.update_one(
+                            {"provider_message_id": mid},
+                            {"$set": {"status": status}}
+                        )
+    except Exception as e:
+        log.exception("Webhook error: %s", e)
+    return {"received": True}
+
+
+# ---------- Seed ----------
+FESTIVAL_SEEDS = [
+    ("New Year", "2026-01-01", "🎊 Happy New Year {Name}! May 2026 bring you joy, sweetness and countless moments to celebrate at Bournvill. Use code NY26 for 20% OFF today.", "sparkles"),
+    ("Makar Sankranti", "2026-01-14", "🪁 Happy Makar Sankranti {Name}! Sweeten your festival with our Til-Gud cake. Show this at Bournvill to enjoy 15% OFF.", "sun"),
+    ("Republic Day", "2026-01-26", "🇮🇳 Happy Republic Day {Name}! Celebrate the tricolour with our special tiranga pastry at Bournvill.", "flag"),
+    ("Holi", "2026-03-04", "🎨 Happy Holi {Name}! Colour up your day with a Bournvill Thandai Cheesecake. Code HOLI25 = 25% OFF.", "sparkles"),
+    ("Ram Navami", "2026-04-05", "🙏 Ram Navami greetings {Name}! Enjoy prasad-worthy peda cake at Bournvill today.", "heart"),
+    ("Eid", "2026-03-31", "🌙 Eid Mubarak {Name}! Sweeten your celebrations with our special sheer-khurma cupcakes at Bournvill.", "moon"),
+    ("Rath Yatra", "2026-07-05", "🚩 Jai Jagannath {Name}! Take home our special Puri-style pancakes today at Bournvill.", "flag"),
+    ("Raksha Bandhan", "2026-08-08", "🎀 Happy Raksha Bandhan {Name}! Gift your sibling a Bournvill hamper — use RAKHI20 for 20% OFF.", "heart"),
+    ("Janmashtami", "2026-08-15", "🦚 Happy Janmashtami {Name}! Try our special white-chocolate makhan mithai at Bournvill today.", "sparkles"),
+    ("Ganesh Chaturthi", "2026-08-25", "🕉️ Ganpati Bappa Morya {Name}! Modak brownies are back at Bournvill! Use GANESH15 for 15% OFF.", "sparkles"),
+    ("Durga Puja", "2026-10-13", "🌺 Shubho Bijoya {Name}! Try our Kolkata-style rosogolla cheesecake at Bournvill.", "heart"),
+    ("Dussehra", "2026-10-15", "🏹 Happy Dussehra {Name}! Victory tastes sweeter with a Bournvill chocolate ravan bar. Code DUSSEHRA20.", "sparkles"),
+    ("Diwali", "2026-11-02", "✨ Happy Diwali {Name}! May your life be filled with sweetness and happiness. Celebrate with Bournvill Cafe & Bakery. Use code DIWALI20 for 20% OFF.", "sparkles"),
+    ("Christmas", "2026-12-25", "🎄 Merry Christmas {Name}! Bournvill wishes you warmth and joy. Grab our plum cake with code XMAS25 for 25% OFF.", "gift"),
+]
 
 
 async def seed():
     if await db.admins.count_documents({}) == 0:
         pw = bcrypt.hashpw(ADMIN_PASSWORD.encode(), bcrypt.gensalt()).decode()
         await db.admins.insert_one({"email": ADMIN_EMAIL, "password_hash": pw})
-        logging.info("Seeded admin: %s", ADMIN_EMAIL)
+        log.info("Seeded admin: %s", ADMIN_EMAIL)
 
     if await db.templates.count_documents({}) == 0:
         seeds = [
@@ -473,6 +856,10 @@ async def seed():
         for n, cat, body in seeds:
             await db.templates.insert_one(Template(name=n, category=cat, body=body).model_dump())
 
+    if await db.festivals.count_documents({}) == 0:
+        for n, d, m, ic in FESTIVAL_SEEDS:
+            await db.festivals.insert_one(Festival(name=n, date=d, message=m, icon=ic).model_dump())
+
     if await db.customers.count_documents({}) == 0:
         today = date.today()
         samples = [
@@ -490,6 +877,19 @@ async def seed():
                          favorite_items=fav, customer_type=ct, total_orders=orders,
                          last_visit=(today - timedelta(days=orders % 30)).isoformat())
             await db.customers.insert_one(c.model_dump())
+
+    # WhatsApp config seed from env
+    if not await db.whatsapp_config.find_one({"_id": "singleton"}) and META_ACCESS_TOKEN:
+        await db.whatsapp_config.insert_one({
+            "_id": "singleton",
+            "access_token": META_ACCESS_TOKEN,
+            "phone_number_id": META_PHONE_NUMBER_ID,
+            "waba_id": META_WABA_ID,
+            "live_mode": WHATSAPP_LIVE_MODE,
+            "default_template": "hello_world",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        log.info("Seeded WhatsApp config (live_mode=%s)", WHATSAPP_LIVE_MODE)
 
 
 app.include_router(api)

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
-import { Plus, Send, Trash2, X } from "lucide-react";
+import { Plus, Send, Trash2, X, Eye } from "lucide-react";
 
 const EMPTY = { name: "", message: "", audience: "All", scheduled_at: "", template_id: "" };
 
@@ -11,6 +11,7 @@ export default function Campaigns() {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState(EMPTY);
   const [sending, setSending] = useState(null);
+  const [preview, setPreview] = useState(null);
 
   const load = async () => {
     const [c, t] = await Promise.all([api.get("/campaigns"), api.get("/templates")]);
@@ -32,7 +33,18 @@ export default function Campaigns() {
   };
 
   const sendNow = async (c) => {
-    if (!window.confirm(`Send "${c.name}" to ${c.audience} customers now?`)) return;
+    // Fetch preview first
+    try {
+      const { data } = await api.get(`/campaigns/${c.id}/preview`);
+      setPreview({ ...data, campaign: c });
+    } catch {
+      toast.error("Failed to load preview");
+    }
+  };
+
+  const confirmSend = async () => {
+    const c = preview.campaign;
+    setPreview(null);
     setSending(c.id);
     try {
       const { data } = await api.post(`/campaigns/${c.id}/send`);
@@ -147,6 +159,50 @@ export default function Campaigns() {
             <div className="flex justify-end gap-2 mt-6">
               <button onClick={() => setOpen(false)} className="px-4 py-2 rounded-xl border border-[#EFEBE9]">Cancel</button>
               <button data-testid="save-campaign-button" onClick={save} className="bv-btn-primary">Create</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Broadcast approval preview */}
+      {preview && (
+        <div className="fixed inset-0 bg-[#3E2723]/50 z-50 flex items-center justify-center p-4" onClick={() => setPreview(null)}>
+          <div className="bv-card p-8 w-full max-w-lg" onClick={(e) => e.stopPropagation()} data-testid="broadcast-preview-modal">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-11 h-11 rounded-2xl bg-[#D2691E]/10 flex items-center justify-center text-[#D2691E]">
+                <Eye size={20} />
+              </div>
+              <div>
+                <h2 className="text-xl font-semibold" style={{ fontFamily: "Outfit" }}>Broadcast approval</h2>
+                <p className="text-xs text-[#795548]">Review before sending</p>
+              </div>
+            </div>
+
+            <div className="bg-[#FAFAF8] border border-[#EFEBE9] rounded-2xl p-6 mb-4">
+              <div className="text-4xl font-semibold text-[#8B5A2B]" style={{ fontFamily: "Outfit" }} data-testid="broadcast-recipient-count">
+                {preview.recipient_count}
+              </div>
+              <div className="text-xs uppercase tracking-wider text-[#795548] mt-1">
+                {preview.audience} recipients will receive this
+              </div>
+            </div>
+
+            <div className="mb-4">
+              <div className="text-xs uppercase tracking-wider text-[#795548] mb-2">
+                Sample preview (as {preview.sample_recipient} will see it)
+              </div>
+              <div className="bg-[#DCF8C6] rounded-2xl rounded-tl-sm p-4 text-sm text-[#3E2723] whitespace-pre-line" data-testid="broadcast-sample">
+                {preview.sample_preview}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button data-testid="broadcast-cancel" onClick={() => setPreview(null)} className="px-4 py-2 rounded-xl border border-[#EFEBE9]">Cancel</button>
+              <button data-testid="broadcast-confirm-send" onClick={confirmSend}
+                disabled={preview.recipient_count === 0}
+                className="bv-btn-primary flex items-center gap-2">
+                <Send size={16} /> Send to {preview.recipient_count}
+              </button>
             </div>
           </div>
         </div>
